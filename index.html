@@ -1,0 +1,136 @@
+<!doctype html>
+<html>
+<body>
+  <h1>Minimal gpt-realtime-2 voice chat</h1>
+  <p>Testing only: this puts your API key in the browser.</p>
+
+  <label>OpenAI Realtime API key</label><br>
+  <input id="key" type="password" style="width:600px" placeholder="sk-..." autocomplete="off"><br><br>
+
+  <label>Initial prompt</label><br>
+  <textarea id="prompt" rows="5" cols="80">You are a concise voice assistant.</textarea><br><br>
+
+  <button id="start">Start conversation</button>
+  <button id="stop" disabled>Stop</button>
+  <pre id="status">idle</pre>
+
+  <audio id="audio" autoplay></audio>
+
+  <script>
+    let pc, dc, stream;
+    const $ = id => document.getElementById(id);
+    const log = (...x) => console.log(new Date().toISOString(), ...x);
+    const status = x => ($("status").textContent = x, log("[status]", x));
+
+    // Wrapper used only so every OpenAI HTTP request/response is visible in DevTools.
+    async function api(url, opts) {
+      log("[api request]", url, { ...opts, headers: { ...opts.headers, Authorization: "Bearer ***" } });
+      const r = await fetch(url, opts);
+      const text = await r.text();
+      log("[api response]", url, r.status, text);
+      if (!r.ok) throw new Error(text);
+      return text;
+    }
+
+    function send(event) {
+      log("[realtime send]", event);
+      dc.send(JSON.stringify(event));
+    }
+
+    $("start").onclick = async () => {
+      try {
+        $("start").disabled = true;
+        $("stop").disabled = false;
+        status("minting client secret");
+
+        // This is intentionally browser-only for repro/testing. Do not ship real API keys in frontend code.
+        const key = $("key").value.trim();
+        const instructions = $("prompt").value;
+
+        // Step 1: exchange the real API key for a short-lived Realtime client secret.
+        const tokenJson = await api("https://api.openai.com/v1/realtime/client_secrets", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session: {
+              type: "realtime",
+              model: "gpt-realtime-2",
+              instructions,
+              audio: { output: { voice: "marin" } }
+            }
+          })
+        });
+        const token = JSON.parse(tokenJson).value;
+
+        status("starting microphone and peer connection");
+        pc = new RTCPeerConnection();
+
+        // Log WebRTC state transitions; these are useful when the failure is before Realtime events arrive.
+        pc.onconnectionstatechange = () => log("[webrtc connectionstate]", pc.connectionState);
+        pc.oniceconnectionstatechange = () => log("[webrtc icestate]", pc.iceConnectionState);
+        pc.onicegatheringstatechange = () => log("[webrtc icegathering]", pc.iceGatheringState);
+        pc.onsignalingstatechange = () => log("[webrtc signaling]", pc.signalingState);
+
+        // Remote model audio arrives as a WebRTC media track and is played by the audio element.
+        pc.ontrack = e => {
+          log("[speech remote track]", e.track.kind, e.streams);
+          $("audio").srcObject = e.streams[0];
+        };
+
+        // Local microphone audio is sent to the model as a WebRTC track.
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream.getTracks().forEach(t => {
+          log("[speech local track]", t.kind, t.label, t.readyState);
+          t.onmute = () => log("[speech local mute]", t.kind);
+          t.onunmute = () => log("[speech local unmute]", t.kind);
+          t.onended = () => log("[speech local ended]", t.kind);
+          pc.addTrack(t, stream);
+        });
+
+        // Realtime JSON events use the WebRTC data channel.
+        dc = pc.createDataChannel("oai-events");
+        dc.onopen = () => {
+          log("[datachannel open]");
+          status("connected; speak into the microphone");
+        };
+        dc.onclose = () => log("[datachannel close]");
+        dc.onerror = e => log("[datachannel error]", e);
+        dc.onmessage = e => {
+          try { log("[realtime receive]", JSON.parse(e.data)); }
+          catch { log("[realtime receive raw]", e.data); }
+        };
+
+        // Step 2: create an SDP offer and post it to the Realtime calls endpoint.
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        status("posting SDP offer");
+        const answerSdp = await api("https://api.openai.com/v1/realtime/calls", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/sdp" },
+          body: offer.sdp
+        });
+
+        // Step 3: install OpenAI's SDP answer to complete the WebRTC session.
+        await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+      } catch (e) {
+        console.error("[fatal]", e);
+        status("error; see console");
+        $("start").disabled = false;
+        $("stop").disabled = true;
+      }
+    };
+
+    $("stop").onclick = () => {
+      log("[stop]");
+      // Tear down all browser resources so a second test starts fresh.
+      if (dc) dc.close();
+      if (pc) pc.close();
+      if (stream) stream.getTracks().forEach(t => t.stop());
+      $("audio").srcObject = null;
+      $("start").disabled = false;
+      $("stop").disabled = true;
+      status("stopped");
+    };
+  </script>
+</body>
+</html>
